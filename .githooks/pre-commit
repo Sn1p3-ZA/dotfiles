@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Checks what is about to be committed: syntax, private files and secrets.
+# install.sh --link turns it on. To skip it once: git commit --no-verify
+set -uo pipefail
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+mapfile -d '' -t files < <(git diff --cached --name-only --diff-filter=ACMR -z)
+[[ ${#files[@]} -gt 0 ]] || exit 0
+# The staged version, which can differ from the file on disk
+printf '%s\0' "${files[@]}" | git checkout-index -z --stdin --prefix="$work/"
+
+failed=0
+fail() {
+  printf '%s\n' "$1" >&2
+  [[ -z "${2:-}" ]] || sed 's/^/    /' <<< "${2//"$work/"/}" >&2
+  failed=1
+}
+have() { command -v "$1" >/dev/null 2>&1; }
+
+qml=()
+for file in "${files[@]}"; do
+  path="$work/$file"
+  case "$file" in
+    quickshell/.config/quickshell/cache/* | quickshell/.config/quickshell/local.json | */rclone.conf | rclone.conf | *.pem | *.key | .env | */.env)
+      fail "Private file: $file"
+      continue
+      ;;
+  esac
+  [[ -f "$path" && ! -L "$path" ]] || continue
+
+  kind="${file##*.}"
+  case "$(head -c 64 "$path" | head -n 1 | tr -d '\0')" in
+    '#!'*python*) kind=py ;;
+    '#!'*sh) kind=sh ;;
+  esac
+  # Templates hold {{names}} that Quickshell fills in
+  [[ "$file" == */templates/* ]] && continue
+  case "$kind" in
+    lua) have luac && { out="$(luac -p "$path" 2>&1)" || fail "Lua error in $file" "$out"; } ;;
+    sh) out="$(bash -n "$path" 2>&1)" || fail "Shell error in $file" "$out" ;;
+    py) have python3 && { out="$(python3 -I -c 'import ast, sys; ast.parse(open(sys.argv[1]).read(), sys.argv[1])' "$path" 2>&1 | tail -n 4)"; [[ -z "$out" ]] || fail "Python error in $file" "$out"; } ;;
+    json) have jq && { out="$(jq empty "$path" 2>&1)" || fail "JSON error in $file" "$out"; } ;;
+    qml) qml+=("$path") ;;
+  esac
+done
+
+# Unlimited warnings: qmllint does not know Quickshell's types. Syntax errors still fail.
+lint=/usr/lib/qt6/bin/qmllint
+if [[ ${#qml[@]} -gt 0 && -x "$lint" ]]; then
+  out="$("$lint" -W -1 "${qml[@]}" 2>&1)" || fail "QML error" "$(grep -A 2 -F '[syntax]' <<< "$out")"
+fi
+
+# Only added lines, and only their place, so the secret is not printed again
+secret='sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[abprs]-[0-9A-Za-z-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(password|passwd|secret|token|api_?key)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"'][^"'"'"'[:space:]{}$]{12,}["'"'"']'
+found="$(git diff --cached --no-color --no-ext-diff --no-prefix -U0 --diff-filter=ACMR |
+  awk '/^\+\+\+ /{file=substr($0,5);next} /^@@/{split($3,a,",");line=substr(a[1],2)+0;next} /^\+/{print file ":" line ":" substr($0,2);line++}' |
+  grep -iE "^[^:]*:[0-9]+:.*($secret)" | cut -d: -f1,2)"
+[[ -z "$found" ]] || fail "This looks like a password or key:" "$found"
+
+if [[ $failed -ne 0 ]]; then
+  echo "Nothing was committed. Fix this, or use --no-verify if it is a false alarm." >&2
+fi
+exit $failed

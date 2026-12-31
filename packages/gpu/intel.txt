@@ -1,0 +1,5 @@
+mesa
+vulkan-intel
+intel-media-driver
+multilib/lib32-mesa
+multilib/lib32-vulkan-intel

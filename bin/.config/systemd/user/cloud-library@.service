@@ -1,0 +1,20 @@
+[Unit]
+Description=%i of all cloud storage accounts together in ~/Cloud/%i
+StartLimitIntervalSec=0
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+# A mount that was killed leaves a folder that cannot be opened
+ExecStartPre=-/usr/bin/fusermount3 -uzq %h/Cloud/%i
+ExecStartPre=/usr/bin/mkdir -p %h/Cloud/%i
+ExecStart=%h/.config/quickshell/scripts/cloud-library.py %i
+ExecStopPost=-/usr/bin/fusermount3 -uzq %h/Cloud/%i
+ExecStopPost=-/usr/bin/rmdir %h/Cloud/%i
+SuccessExitStatus=8
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target

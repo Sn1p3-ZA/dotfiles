@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the desktop every week
+
+[Timer]
+OnCalendar=Sat 11:00
+# Soon after login when the computer was off
+Persistent=true
+
+[Install]
+WantedBy=timers.target

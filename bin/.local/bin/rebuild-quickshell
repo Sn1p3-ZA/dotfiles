@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# rebuild-quickshell [--build-only | --yes]
+# Builds the Arch package again on this machine, for the Qt that is installed now.
+set -euo pipefail
+
+folder="$(mktemp -d --tmpdir="${XDG_CACHE_HOME:-$HOME/.cache}" quickshell-build-XXXXXX)"
+trap 'find "$folder" -delete' EXIT
+cd "$folder"
+
+version="$(pacman -Q quickshell | cut -d' ' -f2)"
+git clone --quiet --depth 1 --branch "${version/:/-}" \
+  https://gitlab.archlinux.org/archlinux/packaging/packages/quickshell.git
+cd quickshell
+
+# The server now packs its downloads differently, so they fail Arch's checksum.
+# The same archive made from git passes it. makepkg still does that check.
+release="${version#*:}"
+release="${release%-*}"
+export SRCDEST="$PWD"
+git clone --quiet --bare --depth 1 --branch "v$release" https://git.outfoxxed.me/quickshell/quickshell source.git
+git -C source.git archive --format=tar.gz --prefix=quickshell/ "v$release" > "quickshell-$release.tar.gz"
+
+if [[ "${1:-}" == --build-only ]]; then
+  makepkg --nocheck
+  ls -- *.pkg.tar*
+else
+  makepkg --syncdeps --nocheck --noconfirm
+  mapfile -t built < <(makepkg --packagelist | grep -v -- '-debug-')
+  confirm=()
+  [[ "${1:-}" != --yes ]] || confirm=(--noconfirm)
+  sudo pacman -U "${confirm[@]}" "${built[@]}"
+  echo "Done. The shell uses it from the next login, or after: qs kill"
+fi

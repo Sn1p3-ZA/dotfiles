@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Prints a line when Quickshell was built for another Qt version than the one
+# installed. It can crash then. install.sh also copies this to /usr/local/lib/desktop
+# for the pacman hook.
+set -euo pipefail
+
+command -v quickshell >/dev/null || exit 0
+built="$(LC_ALL=C grep -aoP '\x00\K6\.\d+\.\d+(?=\x00)' "$(readlink -f "$(command -v quickshell)")" | sort -u || true)"
+installed="$(pacman -Q qt6-base | cut -d' ' -f2)"
+installed="${installed#*:}"
+installed="${installed%-*}"
+
+# Anything but one version means the program looks different from what we expect
+[[ "$built" =~ ^6\.[0-9]+\.[0-9]+$ ]] || exit 0
+if [[ "$built" != "$installed" ]]; then
+  echo "Quickshell was built for Qt $built, but Qt $installed is installed. Run rebuild-quickshell."
+fi

@@ -1,0 +1,3 @@
+snapper
+# Takes one before and after every pacman run
+snap-pac

@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Checks that this desktop is put together as the repo says: links, packages, services,
+# generated files and configs. It changes nothing, and says how to fix what it finds.
+# Fails when something is wrong. Remarks alone do not count.
+#
+#   --before-login   Leave out what only works once the desktop has run
+#   --notify   Say nothing unless something is wrong, and then in a notification.
+#              desktop-doctor.timer runs this every week
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)"
+CONFIG="$HOME/.config"
+SHELL_DIR="$ROOT/quickshell/.config/quickshell"
+PATH="$HOME/.local/bin:$PATH" # the shell may start this without it
+
+if [[ "${1:-}" == --notify ]]; then
+  report="$("$0")" && exit 0
+  first="$(sed -n 's/^ *✗ //p' <<< "$report" | head -n 3 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+  choice="$(timeout 12h notify-send -a Desktop -A show="Show all" "The desktop needs a look" "$first")" || exit 0
+  if [[ "$choice" == show ]]; then
+    terminal="$(jq -r '.apps.terminal // "kitty"' "$SHELL_DIR/settings.json" 2>/dev/null || echo kitty)"
+    systemd-run --user --quiet --collect "$terminal" sh -c '"$0"; printf "\nPress Enter to close"; read -r _' "$0"
+  fi
+  exit 0
+fi
+
+before_login=0
+[[ "${1:-}" != --before-login ]] || before_login=1
+
+if [[ -t 1 ]]; then
+  bold=$'\e[1m' dim=$'\e[2m' red=$'\e[31m' yellow=$'\e[33m' green=$'\e[32m' end=$'\e[0m'
+else
+  bold='' dim='' red='' yellow='' green='' end=''
+fi
+
+problems=0
+remarks=0
+section=""
+clean=1
+
+finish() { [[ -z "$section" || $clean -eq 0 ]] || printf '%s✓%s %s\n' "$green" "$end" "$section"; }
+check() { finish; section="$1"; clean=1; }
+say() { # colour, sign, text, fix
+  [[ $clean -eq 0 ]] || printf '%s%s%s\n' "$bold" "$section" "$end"
+  clean=0
+  printf '  %s%s%s %s\n' "$1" "$2" "$end" "$3"
+  [[ -z "${4:-}" ]] || printf '    %sFix: %s%s\n' "$dim" "$4" "$end"
+}
+wrong() { say "$red" "✗" "$@"; problems=$((problems + 1)); }
+remark() { say "$yellow" "!" "$@"; remarks=$((remarks + 1)); }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+in_session=0
+[[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && timeout 5 hyprctl version >/dev/null 2>&1 && in_session=1
+
+check "Links into this repo"
+while IFS= read -r -d '' file; do
+  package="${file%%/*}"
+  # Top-level files, install lists and dot folders are not linked
+  [[ "$file" == */* && "$package" != packages && "$package" != .* ]] || continue
+  [[ "$(basename "$file")" != .git* && -e "$ROOT/$file" ]] || continue
+  target="$HOME/${file#*/}"
+  [[ "$target" -ef "$ROOT/$file" ]] && continue
+  if [[ -e "$target" ]]; then
+    wrong "$target is not the file in this repo" "$ROOT/install.sh --link"
+  else
+    wrong "$target is missing" "$ROOT/install.sh --link"
+  fi
+done < <(git -C "$ROOT" ls-files -z --cached --others --exclude-standard)
+while IFS= read -r link; do
+  [[ "$(readlink "$link")" != *"$(basename "$ROOT")/"* ]] || wrong "$link points to a file that is gone" "rm '$link'"
+done < <(find "$CONFIG" "$HOME/.local/bin" "$HOME/.local/share" -maxdepth 2 -xtype l 2>/dev/null)
+[[ "$(git -C "$ROOT" config core.hooksPath)" == .githooks ]] ||
+  wrong "The checks before a commit are off" "git -C '$ROOT' config core.hooksPath .githooks"
+
+check "Packages"
+# A font can also come from a bigger collection
+declare -A fonts=([ttf-ibm-plex]="IBM Plex Sans" [ttf-googlesanscode-nerd]="Google Sans Code NF")
+lists=("$ROOT/packages/pacman.txt" "$ROOT/packages/aur.txt")
+# The extras chosen in install.sh
+choices="${XDG_STATE_HOME:-$HOME/.local/state}/desktop-install/choices"
+for extra in $(sed -n 's/^extra_\(.*\)=on$/\1/p' "$choices" 2>/dev/null); do
+  [[ ! -f "$ROOT/packages/extras/$extra.txt" ]] || lists+=("$ROOT/packages/extras/$extra.txt")
+done
+missing=()
+while IFS= read -r name; do
+  [[ -n "${fonts[$name]:-}" && -n "$(fc-list "${fonts[$name]}" 2>/dev/null)" ]] || missing+=("$name")
+done < <(grep -hvE '^[[:space:]]*(#|$)' "${lists[@]}" | sed 's|^aur/||' | xargs pacman -T)
+[[ ${#missing[@]} -eq 0 ]] || wrong "Not installed: ${missing[*]}" "$ROOT/install.sh --packages"
+
+if [[ $before_login -eq 0 ]]; then
+check "Services"
+units=(NetworkManager)
+[[ ! -d /sys/class/bluetooth ]] || units+=(bluetooth)
+for unit in "${units[@]}"; do
+  systemctl is-active -q "$unit" || wrong "$unit is not running" "sudo systemctl enable --now $unit"
+done
+# NetworkManager uses wpa_supplicant, and the two disconnect each other
+! systemctl is-active -q iwd || wrong "iwd is running next to NetworkManager" "sudo systemctl disable --now iwd"
+for unit in pipewire pipewire-pulse wireplumber; do
+  # The socket starts it when something wants to play
+  systemctl --user is-active -q "$unit" || systemctl --user is-active -q "$unit.socket" || wrong "$unit is not running, so there is no sound" "systemctl --user restart $unit"
+done
+if [[ $in_session -eq 1 ]]; then
+  systemctl --user is-active -q desktop-doctor.timer || wrong "The weekly check is off" "systemctl --user enable --now desktop-doctor.timer"
+  systemctl --user is-active -q hyprsunset || wrong "hyprsunset is not running (night light, dimming)" "systemctl --user restart hyprsunset"
+  for name in hyprpaper hypridle; do
+    pgrep -x "$name" >/dev/null || wrong "$name is not running" "hyprctl dispatch 'hl.dsp.exec_cmd(\"$name\")'"
+  done
+  ! pgrep -x dunst >/dev/null || wrong "Dunst is running and may take the notifications" "systemctl --user mask --now dunst"
+fi
+for scope in --system --user; do
+  while read -r unit _; do
+    remark "$unit has failed" "systemctl $scope status $unit"
+  done < <(systemctl "$scope" --failed --no-legend --plain)
+done
+
+fi
+
+check "Hyprland"
+while IFS= read -r file; do
+  out="$(luac -p "$file" 2>&1)" || wrong "$out"
+done < <(find "$ROOT/hypr/.config/hypr" -name '*.lua')
+if [[ $in_session -eq 1 ]]; then
+  errors="$(timeout 5 hyprctl configerrors | grep .)"
+  [[ -z "$errors" ]] || wrong "Config errors: $errors"
+  known="$(timeout 5 hyprctl globalshortcuts)"
+  while IFS= read -r name; do
+    grep -qE "^quickshell:$name( |$)" <<< "$known" || wrong "A key is bound to \"$name\", which the shell does not have"
+  done < <(sed -n 's/^bind(.*shell("\([a-z-]*\)").*/\1/p' "$ROOT/hypr/.config/hypr/hyprland/keybinds.lua" | sort -u)
+fi
+
+check "Shell"
+settings="$SHELL_DIR/settings.json"
+[[ ! -e "$settings" ]] || jq empty "$settings" 2>/dev/null || wrong "settings.json is not valid JSON" "jq empty '$settings' shows where. Without the file, the shell uses its defaults"
+private="$SHELL_DIR/local.json"
+if [[ -e "$private" ]]; then
+  [[ "$(stat -c %a "$private")" == 600 ]] || wrong "Others can read local.json, which holds your AI key" "chmod 600 '$private'"
+  git -C "$ROOT" check-ignore -q "$private" || wrong "git does not ignore local.json, which holds your AI key"
+fi
+while IFS= read -r file; do
+  [[ -x "$file" ]] || wrong "$file cannot be run" "chmod +x '$file'"
+done < <(find "$SHELL_DIR/scripts" "$ROOT/bin/.local/bin" -type f ! -name '.*')
+if [[ $in_session -eq 1 ]]; then
+  if ! pid="$(pgrep -xo 'quickshell|qs')"; then
+    wrong "Quickshell is not running" "hyprctl dispatch 'hl.dsp.exec_cmd(\"quickshell\")'"
+  else
+    timeout 5 qs ipc show 2>/dev/null | grep -q '^target panels' || wrong "Quickshell runs, but does not answer"
+    # A loop in the shell shows up as constant work, even when nothing looks wrong
+    ticks() { sed 's/.*) //' "/proc/$pid/stat" | awk '{print $12 + $13 + $14 + $15}'; }
+    before="$(ticks)"
+    sleep 3
+    busy=$(( ($(ticks) - before) * 100 / ($(getconf CLK_TCK) * 3) ))
+    [[ $busy -lt 25 ]] || remark "Quickshell keeps a processor core $busy% busy. A graph, a video or a loop can do that" "qs log -t 40"
+  fi
+fi
+
+own="$SHELL_DIR/commands.json"
+[[ ! -e "$own" ]] || jq -e 'type == "array" and all(.[]; (.name | type) == "string" and (.run | type) == "string")' "$own" >/dev/null 2>&1 ||
+  wrong "commands.json is not a list of commands with a name and a run"
+
+if [[ $before_login -eq 0 ]]; then
+check "Generated files"
+while IFS='|' read -r template output; do
+  file="$(realpath -m "$CONFIG/$output")"
+  if [[ ! -s "$file" ]]; then
+    wrong "$file is missing or empty. The shell makes it from templates/$template" "Restart the shell from the command menu (Super+P)"
+  elif grep -qE '\{\{[a-zA-Z]+\}\}' "$file"; then
+    wrong "$file still has blanks from templates/$template"
+  fi
+done < <(awk -F'"' '/^ *template: /{t=$2} /^ *output: /{print t "|" $2}' "$SHELL_DIR/modules/theme/AppThemes.qml")
+
+fi
+
+check "Copies outside your home folder"
+same() { # source, copy, install.sh option
+  [[ -e "$2" ]] || { wrong "$2 is missing" "$ROOT/install.sh $3"; return; }
+  cmp -s "$1" "$2" || wrong "$2 is older than the one in this repo" "$ROOT/install.sh $3"
+}
+if ! grep -qx 'login=off' "$choices" 2>/dev/null; then
+  for file in "$ROOT"/packages/sddm/desktop/*; do
+    same "$file" "/usr/share/sddm/themes/desktop/$(basename "$file")" --login-screen
+  done
+  same "$ROOT/packages/sddm/desktop.conf" /etc/sddm.conf.d/desktop.conf --login-screen
+fi
+same "$ROOT/bin/.local/bin/quickshell-qt-check" /usr/local/lib/desktop/quickshell-qt-check --system
+same "$ROOT/packages/pacman-hooks/quickshell-qt.hook" /etc/pacman.d/hooks/quickshell-qt.hook --system
+systemctl is-active -q paccache.timer || wrong "The weekly clean-up of old packages is off" "$ROOT/install.sh --system"
+
+if grep -qx 'snapshots=on' "$choices" 2>/dev/null; then
+  check "Snapshots"
+  pacman -Q snap-pac >/dev/null 2>&1 && [[ -e /etc/snapper/configs/root ]] || wrong "Updates are not in a snapshot" "$ROOT/install.sh --packages --snapshots"
+  systemctl is-active -q snapper-cleanup.timer || wrong "Old snapshots are not removed" "$ROOT/install.sh --snapshots"
+fi
+
+check "Space and updates"
+declare -A fixes=([reboot]="Restart the computer" [quickshell]="rebuild-quickshell" [disk]="clean-caches" [runaway]="Restart the shell from the command menu (Super+P)")
+while IFS='|' read -r kind text; do
+  wrong "$text" "${fixes[$kind]:-}"
+done < <("$SHELL_DIR/scripts/health.sh")
+if have pacdiff; then
+  new="$(pacdiff --output 2>/dev/null | grep -c .)"
+  [[ "$new" -eq 0 ]] || remark "$new new default configs in /etc to compare with yours" "sudo pacdiff"
+fi
+finish
+
+echo
+count() { [[ $1 -eq 1 ]] && echo "1 $2" || echo "$1 $2s"; }
+if [[ $problems -gt 0 ]]; then
+  echo "$(count $problems problem), $(count $remarks remark)."
+  exit 1
+fi
+[[ $remarks -eq 0 ]] && echo "All good." || echo "No problems, $(count $remarks remark)."

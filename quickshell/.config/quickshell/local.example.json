@@ -1,0 +1,8 @@
+{
+    "aiKey": "paste-your-key-here",
+    "place": {
+        "latitude": 0,
+        "longitude": 0,
+        "name": "Your town"
+    }
+}

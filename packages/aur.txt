@@ -1,0 +1,2 @@
+# Mouse cursor, set in hyprland/env.lua
+bibata-cursor-theme-bin

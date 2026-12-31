@@ -1,0 +1,5 @@
+# about: Steam and tools for games. Turns on the multilib repository
+steam
+gamemode
+gamescope
+mangohud

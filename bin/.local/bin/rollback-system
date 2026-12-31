@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Puts the system back to a Btrfs snapshot, such as the one before an update. Your files
+# in /home stay as they are. The system of now is kept too, so this can be undone.
+#
+#   rollback-system           Choose from a list
+#   rollback-system NUMBER    Go back to this snapshot
+#   rollback-system undo      Go back to how it was before the last rollback
+#   rollback-system clean     Delete the systems that rollbacks kept
+#   rollback-system --list    Only show the snapshots
+#   rollback-system --check   Say whether this computer can do it
+#
+# Add --yes to skip the questions. Needs only btrfs-progs, so it also works when an
+# update broke the desktop, and from a snapshot started in the boot menu.
+set -Eeuo pipefail
+
+YES=0
+WANTED=""
+for arg in "$@"; do
+  case "$arg" in
+    --yes) YES=1 ;;
+    -h | --help) sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+    *) WANTED="$arg" ;;
+  esac
+done
+
+die() { printf '%s\n' "$1" >&2; exit 1; }
+sure() { [[ $YES -eq 1 ]] || { local a; read -rp "$1 [y/N] " a && [[ "$a" =~ ^[Yy] ]]; }; }
+
+# "field of a mount in /etc/fstab". It is right even when a snapshot is running
+fstab() { awk -v at="$1" -v n="$2" '$1 !~ /^#/ && $2 == at { print $n; exit }' /etc/fstab; }
+subvol_of() { fstab "$1" 4 | tr , '\n' | sed -n 's|^subvol=/*||p'; }
+
+ROOT="$(subvol_of /)"
+check() {
+  [[ "$(fstab / 3)" == btrfs ]] || die "The system is not on Btrfs, so there are no snapshots to go back to."
+  [[ -n "$ROOT" ]] || die "The system is not in a Btrfs subvolume of its own, such as @, so it cannot be swapped for a snapshot."
+  grep -qE 'subvol=' /proc/cmdline || die "The boot loader does not say which subvolume to start. This computer may use \"snapper rollback\" instead."
+}
+check
+[[ "$WANTED" != --check ]] || exit 0
+
+if [[ $EUID -ne 0 ]]; then
+  exec sudo "$(readlink -f "$0")" "$@"
+fi
+
+work="$(mktemp -d /run/rollback-XXXXXX)"
+top="$work/top"
+mnt="$work/new"
+mkdir "$top" "$mnt"
+new=""
+saved=""
+undo_boot=0
+
+cleanup() {
+  local code=$?
+  trap - EXIT ERR
+  set +e
+  umount -R "$mnt" 2>/dev/null
+  if [[ $undo_boot -eq 1 ]]; then
+    echo "Putting the files in /boot back" >&2
+    cp -r "$saved/." /boot/ && sync
+  fi
+  if [[ -n "$new" && -d "$top/$new" ]]; then
+    btrfs -q subvolume delete "$top/$new"
+    echo "Nothing was changed." >&2
+  fi
+  [[ -z "$saved" ]] || rm -rf -- "$saved"
+  umount "$top" 2>/dev/null
+  rmdir "$mnt" "$top" "$work" 2>/dev/null
+  exit "$code"
+}
+trap cleanup EXIT
+trap 'echo "Something went wrong in line $LINENO." >&2' ERR
+
+device="$(fstab / 1)"
+[[ "$device" != *=* ]] || device="$(blkid -t "${device//\"/}" -o device | head -n 1)"
+mount -t btrfs -o subvolid=5 "$device" "$top"
+
+SNAPSHOTS="$(subvol_of /.snapshots)"
+SNAPSHOTS="${SNAPSHOTS:-$ROOT/.snapshots}"
+
+field() { sed -n "s|.*<$2>\(.*\)</$2>.*|\1|p" "$1" | head -n 1 | sed 's/&lt;/</g; s/&gt;/>/g; s/&amp;/\&/g'; }
+
+show() {
+  local info number when text
+  for number in $(ls "$top/$SNAPSHOTS" 2>/dev/null | grep -E '^[0-9]+$' | sort -rn | head -n "${1:-20}"); do
+    info="$top/$SNAPSHOTS/$number/info.xml"
+    [[ -f "$info" ]] || continue
+    when="$(date -d "$(field "$info" date) UTC" '+%a %d %b %Y %H:%M' 2>/dev/null)"
+    text="$(field "$info" description)"
+    case "$(field "$info" type)" in
+      pre) text="before: $text" ;;
+      post) text="after: $text" ;;
+    esac
+    printf '%5s  %s  %s\n' "$number" "$when" "${text:0:70}"
+  done
+}
+
+kept() { (cd "$top" && ls -1d "$ROOT"-before-rollback-* 2>/dev/null) || true; }
+
+clean() {
+  local names name
+  names="$(kept)"
+  [[ -n "$names" ]] || { echo "There is nothing to delete."; return 0; }
+  while IFS= read -r name; do
+    echo "$name"
+    btrfs subvolume list "$top" | sed 's/.* path //' | awk -v in_="$name/" 'index($0, in_) == 1 { print "  with inside it: " substr($0, length(in_) + 1) }'
+  done <<< "$names"
+  sure "Delete all of this? After that, these rollbacks cannot be undone." || return 0
+  while IFS= read -r name; do
+    btrfs -q subvolume delete --recursive "$top/$name" && echo "Deleted $name"
+  done <<< "$names"
+  [[ ! -f /boot/grub/grub-btrfs.cfg ]] || /etc/grub.d/41_snapshots-btrfs >/dev/null 2>&1 || true
+}
+
+# Mounts a subvolume so that programs in it can work on /boot
+enter() {
+  mount -t btrfs -o "subvol=/$1" "$device" "$mnt"
+  local dir
+  for dir in dev proc sys; do
+    mount --rbind "/$dir" "$mnt/$dir"
+    mount --make-rslave "$mnt/$dir"
+  done
+  ! mountpoint -q /boot || mount --bind /boot "$mnt/boot"
+}
+
+# /boot is often a disk of its own, which snapshots do not have. Its kernels must fit
+# the modules in the snapshot. Sets extra_kernels to those the snapshot does not have.
+extra_kernels=0
+fix_boot() {
+  [[ -n "$(fstab /boot 1)" ]] || return 0
+  mountpoint -q /boot || mount /boot
+  local base name file differs=0
+  local -A has=()
+  for base in "$top/$new"/usr/lib/modules/*/pkgbase; do
+    [[ -f "${base%pkgbase}vmlinuz" ]] || continue
+    name="$(< "$base")"
+    has[$name]="${base%pkgbase}vmlinuz"
+    cmp -s "${has[$name]}" "/boot/vmlinuz-$name" || differs=1
+  done
+  [[ ${#has[@]} -gt 0 ]] || die "This snapshot has no kernel, so it could not start."
+  for file in /boot/vmlinuz-*; do
+    [[ ! -f "$file" || -n "${has[${file#/boot/vmlinuz-}]:-}" ]] || extra_kernels=1
+  done
+  [[ $differs -eq 1 || $extra_kernels -eq 1 ]] || return 0
+
+  [[ -x "$top/$new/usr/bin/mkinitcpio" ]] || die "The kernel has changed since, and this computer does not use mkinitcpio to prepare it."
+  echo "Putting back the kernels of that time"
+  saved="$(mktemp -d /var/tmp/rollback-boot-XXXXXX)"
+  find /boot -maxdepth 1 -type f -exec cp -a -t "$saved" {} +
+  undo_boot=1
+  for file in /boot/vmlinuz-*; do
+    name="${file#/boot/vmlinuz-}"
+    if [[ -f "$file" && -z "${has[$name]:-}" ]]; then
+      rm -f -- "$file" "/boot/initramfs-$name.img" "/boot/initramfs-$name-fallback.img"
+    fi
+  done
+  for name in "${!has[@]}"; do
+    cp -- "${has[$name]}" "/boot/vmlinuz-$name"
+  done
+  enter "$new"
+  chroot "$mnt" mkinitcpio -P > "$work.log" 2>&1 || { tail -n 15 "$work.log" >&2; die "The kernels could not be prepared."; }
+  rm -f -- "$work.log"
+  umount -R "$mnt"
+  sync
+}
+
+restore() { # a subvolume, seen from the top of the disk
+  local source="$1" stamp old path inner target
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  old="$ROOT-before-rollback-$stamp"
+  [[ -e "$top/$source/usr/lib/systemd/systemd" ]] || die "$source does not hold a whole system."
+
+  new="$ROOT-new-$stamp"
+  btrfs -q subvolume snapshot "$top/$source" "$top/$new"
+  # The number belongs to the subvolume that is about to be replaced
+  sed -Ei '/^[^#[:space:]]+[[:space:]]+\/[[:space:]]/ s/subvolid=[0-9]+,|,subvolid=[0-9]+//' "$top/$new/etc/fstab"
+  fix_boot
+
+  local -a nested=()
+  mapfile -t nested < <(btrfs subvolume list -o "$top/$ROOT" | sed 's/.* path //')
+  mv --no-copy -T "$top/$ROOT" "$top/$old"
+  mv --no-copy -T "$top/$new" "$top/$ROOT" || { mv --no-copy -T "$top/$old" "$top/$ROOT"; die "The systems could not be swapped."; }
+  new=""
+  undo_boot=0
+
+  # Subvolumes inside the system, such as the snapshots themselves, are not part of a
+  # snapshot. They move along.
+  for path in "${nested[@]}"; do
+    inner="${path#"$ROOT"/}"
+    target="$top/$ROOT/$inner"
+    # A snapshot has empty folders in their place
+    [[ ! -d "$target" ]] || find "$target" -xdev -depth -type d -empty -delete
+    [[ ! -e "$target" ]] || { echo "Left behind in $old: $inner" >&2; continue; }
+    mkdir -p "$(dirname "$target")"
+    mv --no-copy -T "$top/$old/$inner" "$target" || echo "Left behind in $old: $inner" >&2
+  done
+
+  # Its list of snapshots has the old places too
+  if [[ -f /boot/grub/grub.cfg && ($extra_kernels -eq 1 || -f /boot/grub/grub-btrfs.cfg) ]]; then
+    enter "$ROOT"
+    chroot "$mnt" grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || echo "The boot menu could not be renewed. It may list a kernel that is gone." >&2
+    umount -R "$mnt"
+  fi
+  sync
+  echo "Done. The system you had is kept as $old."
+  echo "After the restart: \"rollback-system undo\" goes back to it, and \"rollback-system clean\" deletes it."
+}
+
+case "$WANTED" in
+  --list) show 1000; exit 0 ;;
+  clean) clean; exit 0 ;;
+  undo)
+    source="$(kept | sort | tail -n 1)"
+    [[ -n "$source" ]] || die "There was no rollback to undo."
+    text="how it was before the rollback of ${source##*-before-rollback-}"
+    ;;
+  *)
+    if [[ -z "$WANTED" ]]; then
+      echo "Your files in /home stay as they are. The newest snapshots of the system:"
+      echo
+      show
+      echo
+      read -rp "Go back to number (Enter to stop): " WANTED
+      [[ -n "$WANTED" ]] || exit 0
+    fi
+    [[ "$WANTED" =~ ^[0-9]+$ && -d "$top/$SNAPSHOTS/$WANTED/snapshot" ]] || die "There is no snapshot $WANTED. See: rollback-system --list"
+    source="$SNAPSHOTS/$WANTED/snapshot"
+    text="snapshot $WANTED"
+    ;;
+esac
+
+sure "Put the system back to $text? Close your work first." || exit 0
+restore "$source"
+if [[ $YES -eq 0 ]] && sure "Restart now? Until then, changes to the system are lost."; then
+  systemctl reboot
+else
+  echo "Restart as soon as you can. Until then, changes to the system are lost."
+fi

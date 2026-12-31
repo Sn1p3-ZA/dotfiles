@@ -1,0 +1,114 @@
+# Hyprland session. Names match what the configs actually launch.
+hyprland
+hypridle
+hyprlock
+hyprpaper
+# Fallback for the password prompt in Quickshell; not started
+hyprpolkitagent
+hyprsunset
+xdg-desktop-portal-hyprland
+# File pickers, which the Hyprland portal does not have
+xdg-desktop-portal-gtk
+
+# Shell, terminal, launcher
+quickshell
+kitty
+wofi
+
+# Qt libraries Quickshell links against
+qt6-5compat
+qt6-base
+qt6-declarative
+qt6-svg
+qt6-wayland
+
+# Symlinks this repo into $HOME, and updates it
+stow
+git
+curl
+# Reads the shortcuts, and checks the Hyprland config
+lua
+
+# Sound, network, Bluetooth and battery levels
+pipewire
+pipewire-audio
+# Else pacman picks jack2, which cannot be installed next to it
+pipewire-jack
+pipewire-pulse
+wireplumber
+networkmanager
+bluez
+bluez-utils
+upower
+
+# Default file manager and login screen. Breeze draws KDE apps in our colours
+dolphin
+breeze
+breeze-icons
+kio-extras
+ffmpegthumbs
+sddm
+
+# Called by the shell
+pavucontrol
+playerctl
+less
+pciutils
+xdg-utils
+xdg-user-dirs
+sound-theme-freedesktop
+sqlite
+wl-clipboard
+cliphist
+libnotify
+jq
+
+# Screenshots, recording and the colour picker
+grim
+slurp
+satty
+hyprpicker
+gpu-screen-recorder
+
+# Copying text from the screen. Add tesseract-data-* for other languages
+tesseract
+tesseract-data-eng
+
+# Reading QR codes from the screen
+zbar
+
+# Sums and currencies in the command menu
+libqalculate
+
+# Phones: sshfs opens their files, zenity picks files to send
+kdeconnect
+sshfs
+zenity
+python-gobject
+
+# Cloud storage accounts as folders. secret-tool, in libsecret, keeps the key of their config
+rclone
+fuse3
+libsecret
+gnome-keyring
+# Shows the documents of all accounts in one folder
+python-mfusepy
+
+# Brightness of external monitors
+ddcutil
+
+# Pending updates in Settings > About, and clean-caches
+pacman-contrib
+
+# Builds Quickshell again after a Qt update
+base-devel
+
+# Web apps, and their icons
+chromium
+imagemagick
+python
+
+# Interface font, and the one for Kitty
+ttf-ibm-plex
+ttf-googlesanscode-nerd
+noto-fonts-emoji

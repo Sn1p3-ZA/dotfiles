@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Turn websites into apps that open in their own Chromium window.
+
+webapp add NAME ADDRESS [ICON]   ICON is a file or an image address.
+                                 With "" as NAME, the site's own name is used
+webapp remove NAME
+webapp list [--json]
+webapp sync                      Make the launchers match the list
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+from functools import lru_cache
+from html.parser import HTMLParser
+from http.client import HTTPException
+from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urljoin, urlsplit
+from urllib.request import Request, urlopen
+
+HOME = Path.home()
+LIST = HOME / ".config/webapps/list.txt"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")
+LAUNCHERS = DATA / "applications"
+ICONS = DATA / "webapps"
+LIMIT = 5_000_000
+
+
+def slug(name):
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+
+
+def check(name, url, icon=""):
+    try:
+        parts = urlsplit(url)
+        valid = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
+    except ValueError:  # such as a port that is not a number
+        valid = False
+    if not valid:
+        sys.exit(f"Not a web address: {url}")
+    if re.search(r"[\s\"'`$\\|]", url):
+        sys.exit(f"Write spaces and quotes in the address as %20 and so on: {url}")
+    if not slug(name) or re.search(r"[|\n\\]", name + icon) or name.startswith("#"):
+        sys.exit(f"Use letters or numbers in the name, without | or \\: {name}")
+
+
+def read_list():
+    apps = []
+    for line in LIST.read_text().splitlines() if LIST.exists() else []:
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = [field.strip() for field in line.split("|")] + [""]
+        if len(fields) < 3:
+            sys.exit(f"Cannot read this line in {LIST}: {line}")
+        check(*fields[:3])
+        apps.append(tuple(fields[:3]))
+    return apps
+
+
+def write_list(apps):
+    comments = [l for l in LIST.read_text().splitlines() if l.startswith("#")] if LIST.exists() else []
+    LIST.parent.mkdir(parents=True, exist_ok=True)
+    LIST.write_text("\n".join(comments + [" | ".join(filter(None, app)) for app in apps]) + "\n")
+
+
+@lru_cache
+def fetch(url):
+    if urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("not a web address")
+    with urlopen(Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10) as reply:
+        body = reply.read(LIMIT + 1)
+        if len(body) > LIMIT:
+            raise ValueError("too large")
+        return body, reply.url
+
+
+class Links(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+        self.site_name = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "link":
+            self.links.append({key: value or "" for key, value in attrs})
+        elif tag == "meta" and ("property", "og:site_name") in attrs:
+            self.site_name = dict(attrs).get("content") or ""
+
+
+def read_page(url):
+    body, base = fetch(url)
+    page = Links()
+    page.feed(body.decode("utf-8", "replace"))
+    return page, base
+
+
+def site_name(url):
+    """What the site calls itself, or else a name made from the address."""
+    def host(address):
+        return urlsplit(address).hostname.removeprefix("www.")
+
+    names = []
+    try:
+        page, base = read_page(url)
+        # A sign-in page on another site has the wrong name
+        if host(base) == host(url):
+            for link in page.links:
+                if "manifest" in link.get("rel", "").lower().split():
+                    try:
+                        manifest = json.loads(fetch(urljoin(base, link.get("href", "")))[0])
+                        names += [manifest.get("short_name"), manifest.get("name")]
+                    except (OSError, HTTPException, ValueError, AttributeError):
+                        pass
+            names.append(page.site_name)
+    except (OSError, HTTPException, ValueError):
+        pass
+    for name in names:
+        if isinstance(name, str):
+            name = " ".join(re.sub(r"[|\\\x00-\x1f]", " ", name).split()).lstrip("#")[:40].strip()
+            if slug(name):
+                return name
+    parts = [part for part in host(url).split(".") if part not in ("app", "web")]
+    return parts[0].capitalize() if parts else host(url)
+
+
+def must_exist(url):
+    """Stop on a mistyped address. A site that refuses scripts is fine."""
+    try:
+        fetch(url)
+    except URLError as error:
+        if isinstance(error.reason, socket.gaierror):
+            sys.exit(f"Cannot find {urlsplit(url).hostname}. Check the address and your connection.")
+    except (OSError, HTTPException, ValueError):
+        pass
+
+
+def size(text):
+    if text == "any":
+        return 512
+    return max(map(int, re.findall(r"(\d+)x", text or "")), default=0)
+
+
+def icon_addresses(url):
+    """Icons the site offers, largest first."""
+    found = []
+    try:
+        page, base = read_page(url)
+    except (OSError, HTTPException, ValueError):
+        return [urljoin(url, "/favicon.ico")]
+    for link in page.links:
+        rel, href = link.get("rel", "").lower().split(), link.get("href", "")
+        if not href:
+            continue
+        if "manifest" in rel:
+            try:
+                text, manifest = fetch(urljoin(base, href))
+                for icon in json.loads(text).get("icons", []):
+                    if "any" in icon.get("purpose", "any").split():
+                        found.append((size(icon.get("sizes")), urljoin(manifest, icon["src"])))
+            except (OSError, HTTPException, ValueError, KeyError, AttributeError, TypeError):
+                pass
+        elif any(r.startswith("apple-touch-icon") for r in rel):
+            found.append((size(link.get("sizes")) or 180, urljoin(base, href)))
+        elif "icon" in rel:
+            found.append((size(link.get("sizes")) or 32, urljoin(base, href)))
+    found.sort(key=lambda item: -item[0])
+    return [address for _, address in found] + [urljoin(base, "/favicon.ico")]
+
+
+def image_type(data):
+    if data.startswith(b"\x89PNG"):
+        return "png"
+    if data.startswith(b"\xff\xd8"):
+        return "jpeg"
+    if data.startswith(b"\0\0\1\0"):
+        return "ico"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if b"<svg" in data[:2000]:
+        return "svg"
+    return None
+
+
+def save_icon(data, target):
+    kind = image_type(data)
+    if not kind:
+        return False
+    ICONS.mkdir(parents=True, exist_ok=True)
+    # An .ico holds several sizes; keep the largest
+    if kind == "ico":
+        sizes = subprocess.run(["magick", "identify", "-format", "%w\n", "ico:-"], input=data, capture_output=True)
+        widths = [int(w) for w in sizes.stdout.split()]
+        if not widths:
+            return False
+        source = f"ico:-[{widths.index(max(widths))}]"
+    else:
+        source = f"{kind}:-"
+    density = ["-density", "384"] if kind == "svg" else []
+    result = subprocess.run(
+        ["magick", "-background", "none", *density, source, "-resize", "256x256",
+         "-gravity", "center", "-extent", "256x256", f"png32:{target}"],
+        input=data, capture_output=True)
+    return result.returncode == 0 and target.exists()
+
+
+def make_icon(name, url, icon):
+    target = ICONS / f"{slug(name)}.png"
+    if icon and not icon.startswith(("http://", "https://")):
+        path = Path(icon).expanduser()
+        if path.is_file() and save_icon(path.read_bytes(), target):
+            return
+    else:
+        for address in [icon] if icon else icon_addresses(url):
+            try:
+                if save_icon(fetch(address)[0], target):
+                    return
+            except (OSError, HTTPException, ValueError):
+                continue
+    print(f"No usable icon for {name}, so it gets Chromium's. Add one with: webapp add '{name}' '{url}' ICON",
+          file=sys.stderr)
+
+
+def window_class(url):
+    """The class Chromium gives the window, so the bar can find the icon."""
+    parts = urlsplit(url)
+    return f"chrome-{parts.hostname}__{(parts.path or '/')[1:].replace('/', '_')}-Default"
+
+
+def launcher(name):
+    return LAUNCHERS / f"webapp-{slug(name)}.desktop"
+
+
+def write_launcher(name, url):
+    icon = ICONS / f"{slug(name)}.png"
+    LAUNCHERS.mkdir(parents=True, exist_ok=True)
+    launcher(name).write_text(f"""[Desktop Entry]
+Type=Application
+Name={name}
+Comment=Web app
+Exec=chromium --no-first-run --no-default-browser-check "--app={url.replace('%', '%%')}"
+Icon={icon if icon.exists() else 'chromium'}
+StartupWMClass={window_class(url)}
+Categories=Network;
+""")
+
+
+def delete(name_slug):
+    (LAUNCHERS / f"webapp-{name_slug}.desktop").unlink(missing_ok=True)
+    (ICONS / f"{name_slug}.png").unlink(missing_ok=True)
+
+
+def main(args):
+    match args:
+        case ["add", name, url, *rest] if len(rest) < 2:
+            if "://" not in url:
+                url = "https://" + url
+            icon = rest[0] if rest else ""
+            if icon and "://" not in icon:
+                icon = str(Path(icon).expanduser().resolve())
+            check(name.strip() or "site", url, icon)
+            must_exist(url)
+            name = name.strip() or site_name(url)
+            check(name, url, icon)
+            apps = read_list()
+            if any(slug(app[0]) == slug(name) and app[1] != url for app in apps):
+                sys.exit(f"There is already a web app called {name}. Choose another name.")
+            apps = [app for app in apps if slug(app[0]) != slug(name)]
+            delete(slug(name))
+            make_icon(name, url, icon)
+            write_launcher(name, url)
+            write_list(sorted(apps + [(name, url, icon)], key=lambda app: app[0].lower()))
+            print(f"Added {name}")
+        case ["remove", name]:
+            apps = read_list()
+            kept = [app for app in apps if slug(app[0]) != slug(name)]
+            if len(kept) == len(apps):
+                sys.exit(f"No web app is called {name}")
+            write_list(kept)
+            delete(slug(name))
+            print(f"Removed {name}")
+        case ["list"]:
+            for name, url, _ in read_list():
+                print(f"{name}\t{url}")
+        case ["list", "--json"]:
+            print(json.dumps([{
+                "name": name,
+                "url": url,
+                "id": f"webapp-{slug(name)}",
+                "icon": str(ICONS / f"{slug(name)}.png") if (ICONS / f"{slug(name)}.png").exists() else "",
+            } for name, url, _ in read_list()]))
+        case ["sync"]:
+            apps = read_list()
+            wanted = {slug(app[0]) for app in apps}
+            for path in LAUNCHERS.glob("webapp-*.desktop"):
+                if path.stem.removeprefix("webapp-") not in wanted:
+                    delete(path.stem.removeprefix("webapp-"))
+            for name, url, icon in apps:
+                if not (ICONS / f"{slug(name)}.png").exists():
+                    make_icon(name, url, icon)
+                write_launcher(name, url)
+        case _:
+            sys.exit(__doc__.strip())
+
+
+main(sys.argv[1:])

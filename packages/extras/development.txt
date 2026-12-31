@@ -1,0 +1,9 @@
+# about: Docker, GitHub, Node, uv and Visual Studio Code
+# enable: docker.socket
+docker
+docker-compose
+github-cli
+nodejs
+npm
+uv
+aur/visual-studio-code-bin

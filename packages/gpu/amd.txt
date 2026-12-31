@@ -1,0 +1,5 @@
+# multilib/ lines are only installed with the gaming extra
+mesa
+vulkan-radeon
+multilib/lib32-mesa
+multilib/lib32-vulkan-radeon

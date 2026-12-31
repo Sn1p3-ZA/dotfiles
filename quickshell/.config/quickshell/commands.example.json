@@ -1,0 +1,4 @@
+[
+    { "name": "Edit your commands", "run": "xdg-open ~/.config/quickshell/commands.json", "icon": "pencil", "words": "own add custom" },
+    { "name": "Disk use of the home folder", "run": "du -xh --max-depth=1 ~ 2>/dev/null | sort -h", "terminal": true, "icon": "hard-drive", "words": "space size" }
+]

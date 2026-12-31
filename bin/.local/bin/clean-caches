@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# clean-caches [--dry-run] [--no-sudo]
+# Removes old downloads and builds that pacman and paru keep. The newest two
+# versions of each installed package stay, so you can still go back one.
+set -euo pipefail
+
+dry=0
+use_sudo=1
+for option in "$@"; do
+  case "$option" in
+    --dry-run) dry=1 ;;
+    --no-sudo) use_sudo=0 ;;
+    *) echo "Usage: clean-caches [--dry-run] [--no-sudo]" >&2; exit 1 ;;
+  esac
+done
+
+if pgrep -x 'pacman|paru|yay|makepkg' >/dev/null; then
+  echo "A package manager is running. Try again when it is done." >&2
+  exit 1
+fi
+
+if [[ $dry -eq 1 ]]; then
+  prune=-d
+  clean=-n
+else
+  prune=-r
+  clean=-f
+fi
+
+clones="${XDG_CACHE_HOME:-$HOME/.cache}/paru/clone"
+if [[ -d "$clones" ]]; then
+  before="$(du -s "$clones" | cut -f1)"
+  for folder in "$clones"/*/; do
+    [[ -d "$folder/.git" ]] || continue
+    # Installers you had to download by hand, such as DaVinci Resolve
+    grep -qsE 'source.* = (.*::)?(file|manual)://' "$folder/.SRCINFO" && continue
+    # Only files git does not track: sources and build folders. PKGBUILDs stay.
+    git -C "$folder" clean -ffdxq $clean -e '*.pkg.tar*'
+    if compgen -G "$folder*.pkg.tar*" >/dev/null; then
+      paccache $prune -q -k2 -c "$folder"
+      paccache $prune -q -u -k0 -c "$folder"
+    fi
+  done
+  after="$(du -s "$clones" | cut -f1)"
+  [[ $dry -eq 1 ]] || echo "Removed $(( (before - after) / 1048576 )) GB of AUR downloads and builds"
+fi
+
+if [[ $dry -eq 1 ]]; then
+  paccache -dk2
+  paccache -duk0
+elif [[ $use_sudo -eq 1 ]]; then
+  sudo paccache -rk2
+  sudo paccache -ruk0
+fi

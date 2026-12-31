@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Shows new Arch news, then updates everything: a snapshot, Arch packages, AUR packages
+# and Flatpaks. Then removes old downloads and says what still needs doing.
+set -uo pipefail
+PATH="$HOME/.local/bin:$PATH" # the shell may start this without it
+
+step() { printf '\n\e[1m%s\e[0m\n' "$1"; }
+
+free_gb=$(( $(df --output=avail / | tail -n1) / 1048576 ))
+if [[ $free_gb -lt 15 ]]; then
+  echo "Only $free_gb GB is free, which is too little to update safely. Run clean-caches first." >&2
+  exit 1
+fi
+
+step "Arch news"
+if ! arch-news --ask; then
+  echo "Nothing was updated." >&2
+  exit 1
+fi
+
+# snap-pac takes snapshots around every pacman run. Without it, take one here.
+if [[ ! -e /etc/snapper/configs/root ]]; then
+  echo "There are no snapshots on this computer, so this update cannot be undone."
+elif ! pacman -Q snap-pac &>/dev/null; then
+  step "Snapshot"
+  if ! sudo snapper -c root create --cleanup-algorithm number --description "Before update-system"; then
+    echo "No snapshot was taken, so nothing was updated." >&2
+    exit 1
+  fi
+fi
+
+step "Arch packages"
+if ! sudo pacman -Syu; then
+  echo "The update stopped. Nothing else was changed." >&2
+  [[ ! -e /etc/snapper/configs/root ]] || echo "If something is broken now: rollback-system" >&2
+  exit 1
+fi
+
+todo=()
+
+if command -v paru >/dev/null; then
+  step "AUR packages"
+  paru -Sua || todo+=("Some AUR packages were not updated")
+fi
+
+if command -v flatpak >/dev/null; then
+  step "Flatpaks"
+  flatpak update || todo+=("Flatpaks were not updated")
+fi
+
+step "Old downloads"
+clean-caches || todo+=("Old downloads were not removed")
+
+step "Checks"
+stale="$(quickshell-qt-check)"
+if [[ -n "$stale" ]]; then
+  echo "$stale"
+  read -rp "Rebuild it now? This takes a minute or two. [Y/n] " answer
+  if [[ ! "$answer" =~ ^[Nn] ]]; then
+    rebuild-quickshell || todo+=("Quickshell could not be rebuilt")
+  fi
+fi
+
+# The new Hyprland may not accept the old config
+if ! config="$(Hyprland --verify-config 2>&1)"; then
+  todo+=("Hyprland reports config errors: $(tail -n 5 <<< "$config")")
+fi
+
+while IFS= read -r file; do
+  todo+=("New default config to compare: $file")
+done < <(pacdiff --output 2>/dev/null)
+
+while IFS='|' read -r _ text; do
+  todo+=("$text")
+done < <("$HOME/.config/quickshell/scripts/health.sh")
+
+if [[ ${#todo[@]} -eq 0 ]]; then
+  echo "All good."
+else
+  printf -- '- %s\n' "${todo[@]}"
+fi

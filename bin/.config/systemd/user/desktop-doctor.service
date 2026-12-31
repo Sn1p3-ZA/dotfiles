@@ -1,0 +1,6 @@
+[Unit]
+Description=Check the desktop and say so when something is wrong
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/desktop-doctor --notify

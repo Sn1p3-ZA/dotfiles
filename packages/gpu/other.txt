@@ -1,0 +1,5 @@
+# Software drawing, for virtual machines and unknown cards
+mesa
+vulkan-swrast
+multilib/lib32-mesa
+multilib/lib32-vulkan-swrast

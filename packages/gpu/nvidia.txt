@@ -1,0 +1,6 @@
+# GTX 16, RTX 20 or newer. install.sh adds the headers of the installed kernels
+nvidia-open-dkms
+nvidia-utils
+libva-nvidia-driver
+egl-wayland
+multilib/lib32-nvidia-utils

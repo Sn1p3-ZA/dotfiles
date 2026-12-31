@@ -1,0 +1,4 @@
+# about: Tailscale and NetBird, for the VPN page of the right menu
+# enable: tailscaled.service
+tailscale
+aur/netbird

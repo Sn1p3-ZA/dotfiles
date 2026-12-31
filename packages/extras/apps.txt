@@ -1,0 +1,8 @@
+# about: Zen, Discord, Thunderbird, Inkscape, Kdenlive, OnlyOffice and 1Password
+discord
+thunderbird
+inkscape
+kdenlive
+aur/zen-browser-bin
+aur/onlyoffice-bin
+aur/1password
